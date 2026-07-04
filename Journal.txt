@@ -1,0 +1,2192 @@
+import warnings
+warnings.filterwarnings("ignore")
+
+import torch.multiprocessing
+torch.multiprocessing.set_sharing_strategy('file_system')
+
+import os
+import sys
+import cv2
+import random
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms, models
+from torch.optim.lr_scheduler import OneCycleLR
+from sklearn.metrics import (
+    classification_report, confusion_matrix,
+    roc_auc_score, average_precision_score,
+    precision_score, recall_score, f1_score,
+    roc_curve, matthews_corrcoef,
+    cohen_kappa_score, brier_score_loss,
+    log_loss
+)
+from collections import Counter
+from PIL import Image
+import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use('Agg')
+import seaborn as sns
+import time
+import pandas as pd
+import inspect
+
+plt.rcParams['font.family'] = 'DejaVu Sans'
+plt.rcParams['font.size']   = 11
+
+# ══════════════════════════════════════════════════════════════════
+# NOTEBOOK-SAFE PROGRESS BAR
+# ══════════════════════════════════════════════════════════════════
+class _SimplePbar(object):
+    def __init__(self, iterable, desc='',
+                 leave=True, ncols=None,
+                 dynamic_ncols=False, **kwargs):
+        self.iterable = list(iterable)
+        self.desc     = desc
+        self.leave    = leave
+        self.total    = len(self.iterable)
+        self.n        = 0
+        self._pfix    = {}
+
+    def __iter__(self):
+        for item in self.iterable:
+            self.n += 1
+            self._print()
+            yield item
+        if self.leave:
+            sys.stdout.write('\n')
+            sys.stdout.flush()
+
+    def set_postfix(self, d):
+        self._pfix = d
+        self._print()
+
+    def _print(self):
+        pct  = 100.0 * self.n / max(self.total, 1)
+        done = int(pct / 5)
+        bar  = '#'*done + '-'*(20-done)
+        post = '  '.join(
+            '{}={}'.format(k, v)
+            for k, v in self._pfix.items())
+        line = '\r{} [{:s}] {:5.1f}% {}/{} {}'.format(
+            self.desc, bar, pct,
+            self.n, self.total, post)
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+
+def _make_tqdm():
+    try:
+        from tqdm.notebook import tqdm as _nb
+        list(_nb(range(1), desc='init',
+                 leave=False))
+        print("tqdm: notebook mode")
+        return _nb
+    except Exception:
+        pass
+    try:
+        from tqdm import tqdm as _std
+        print("tqdm: standard mode")
+        return _std
+    except Exception:
+        pass
+    print("tqdm: simple fallback mode")
+    return _SimplePbar
+
+tqdm = _make_tqdm()
+
+# ══════════════════════════════════════════════════════════════════
+# VERSION-SAFE HELPERS
+# ══════════════════════════════════════════════════════════════════
+def safe_load(path):
+    if 'weights_only' in inspect.signature(
+            torch.load).parameters:
+        return torch.load(path, weights_only=False)
+    return torch.load(path)
+
+def safe_precision(yt, yp):
+    if 'zero_division' in inspect.signature(
+            precision_score).parameters:
+        return precision_score(
+            yt, yp, zero_division=0)
+    try:    return precision_score(yt, yp)
+    except: return 0.0
+
+def safe_recall(yt, yp):
+    if 'zero_division' in inspect.signature(
+            recall_score).parameters:
+        return recall_score(
+            yt, yp, zero_division=0)
+    try:    return recall_score(yt, yp)
+    except: return 0.0
+
+def safe_f1(yt, yp):
+    if 'zero_division' in inspect.signature(
+            f1_score).parameters:
+        return f1_score(yt, yp, zero_division=0)
+    try:    return f1_score(yt, yp)
+    except: return 0.0
+
+def safe_clf_report(yt, yp, target_names):
+    if 'zero_division' in inspect.signature(
+            classification_report).parameters:
+        return classification_report(
+            yt, yp, target_names=target_names,
+            digits=4, zero_division=0)
+    return classification_report(
+        yt, yp, target_names=target_names,
+        digits=4)
+
+def safe_mcc(yt, yp):
+    try:    return matthews_corrcoef(yt, yp)
+    except: return 0.0
+
+def safe_kappa(yt, yp):
+    try:    return cohen_kappa_score(yt, yp)
+    except: return 0.0
+
+def safe_brier(yt, yprob):
+    try:    return brier_score_loss(yt, yprob)
+    except: return 1.0
+
+def safe_logloss(yt, yprob):
+    try:
+        probs = np.column_stack([1-yprob, yprob])
+        return log_loss(yt, probs)
+    except: return 99.0
+
+def _has_model(name):
+    return hasattr(models, name)
+
+# ══════════════════════════════════════════════════════════════════
+# EXTENDED METRICS
+# ══════════════════════════════════════════════════════════════════
+def compute_all_metrics(yt, yp, yr):
+    cm = confusion_matrix(yt, yp)
+    tn, fp, fn, tp = cm.ravel()
+    total   = tn + fp + fn + tp
+    tpr     = tp/(tp+fn)   if (tp+fn)>0 else 0.0
+    tnr     = tn/(tn+fp)   if (tn+fp)>0 else 0.0
+    fpr_val = fp/(fp+tn)   if (fp+tn)>0 else 0.0
+    fnr     = fn/(fn+tp)   if (fn+tp)>0 else 0.0
+    fdr     = fp/(fp+tp)   if (fp+tp)>0 else 0.0
+    for_val = fn/(fn+tn)   if (fn+tn)>0 else 0.0
+    ppv     = tp/(tp+fp)   if (tp+fp)>0 else 0.0
+    npv     = tn/(tn+fn)   if (tn+fn)>0 else 0.0
+    plr     = tpr/fpr_val  if fpr_val>0 else 0.0
+    nlr     = fnr/tnr      if tnr>0     else 0.0
+    dor     = plr/nlr      if nlr>0     else 0.0
+    prev    = (tp+fn)/total if total>0  else 0.0
+    bal_acc = (tpr+tnr)/2.0
+
+    def fbeta(b, pr, re):
+        d = b*b*pr + re
+        return (1+b*b)*pr*re/d if d>0 else 0.0
+
+    f1_v  = fbeta(1,   ppv, tpr)
+    f2_v  = fbeta(2,   ppv, tpr)
+    f05_v = fbeta(0.5, ppv, tpr)
+    mcc   = safe_mcc(yt, yp)
+    kappa = safe_kappa(yt, yp)
+    ts    = tp/(tp+fn+fp) if (tp+fn+fp)>0 else 0.0
+    informedness = tpr + tnr - 1.0
+    markedness   = ppv + npv - 1.0
+    roc_auc = roc_auc_score(yt, yr)
+    pr_auc  = average_precision_score(yt, yr)
+    brier   = safe_brier(yt, yr)
+    ll      = safe_logloss(yt, yr)
+    acc     = 100.0 * np.mean(yt == yp)
+
+    return {
+        'TP': int(tp), 'TN': int(tn),
+        'FP': int(fp), 'FN': int(fn),
+        'Accuracy(%)':      round(acc,     4),
+        'Precision(PPV)':   round(ppv,     4),
+        'Sensitivity(TPR)': round(tpr,     4),
+        'Specificity(TNR)': round(tnr,     4),
+        'NPV':              round(npv,     4),
+        'FPR':              round(fpr_val, 4),
+        'FNR':              round(fnr,     4),
+        'FDR':              round(fdr,     4),
+        'FOR':              round(for_val, 4),
+        'F1':               round(f1_v,    4),
+        'F2':               round(f2_v,    4),
+        'F0.5':             round(f05_v,   4),
+        'MCC':              round(mcc,     4),
+        'CohenKappa':       round(kappa,   4),
+        'BalancedAcc':      round(bal_acc, 4),
+        'Informedness(J)':  round(informedness, 4),
+        'Markedness':       round(markedness,   4),
+        'ThreatScore(CSI)': round(ts,      4),
+        'PLR':              round(plr,     4),
+        'NLR':              round(nlr,     4),
+        'DOR':              round(dor,     4),
+        'Prevalence':       round(prev,    4),
+        'AUC-ROC':          round(roc_auc, 4),
+        'PR-AUC':           round(pr_auc,  4),
+        'BrierScore':       round(brier,   4),
+        'LogLoss':          round(ll,      4),
+    }
+
+# ══════════════════════════════════════════════════════════════════
+# CONFIGURATION
+# ══════════════════════════════════════════════════════════════════
+SEED        = 42
+BATCH_SIZE  = 32
+NUM_EPOCHS  = 100
+GRADCAM_N   = 20
+CLASS_NAMES = ["NRG", "RG"]
+NUM_CLASSES = 2
+EARLY_STOP  = 10
+
+# ══════════════════════════════════════════════════════════════════
+# LABEL SMOOTHING LOSS
+# ══════════════════════════════════════════════════════════════════
+class LabelSmoothingCrossEntropy(nn.Module):
+    def __init__(self, smoothing=0.0, weight=None):
+        super(LabelSmoothingCrossEntropy,
+              self).__init__()
+        self.smoothing = smoothing
+        self.weight    = weight
+
+    def forward(self, logits, targets):
+        n_cls    = logits.size(1)
+        log_prob = F.log_softmax(logits, dim=1)
+        with torch.no_grad():
+            sv = self.smoothing / max(n_cls-1, 1)
+            st = torch.full_like(log_prob, sv)
+            st.scatter_(1, targets.unsqueeze(1),
+                        1.0 - self.smoothing)
+        if self.weight is not None:
+            w    = self.weight[targets]
+            loss = -(st * log_prob).sum(dim=1)
+            loss = (loss*w).sum()/(w.sum()+1e-8)
+        else:
+            loss = -(st * log_prob).sum(
+                dim=1).mean()
+        return loss
+
+# ══════════════════════════════════════════════════════════════════
+# DEVICE & SEED
+# ══════════════════════════════════════════════════════════════════
+def get_device():
+    if not torch.cuda.is_available():
+        print("WARNING: CUDA not available.")
+        return torch.device("cpu")
+    try:
+        _x = torch.zeros(1,1,4,4,device="cuda")
+        _w = torch.zeros(1,1,3,3,device="cuda")
+        F.conv2d(_x,_w,padding=1); del _x,_w
+        name = torch.cuda.get_device_name(0)
+        cap  = torch.cuda.get_device_capability(0)
+        mem  = (torch.cuda.get_device_properties(0)
+                .total_memory/1024**3)
+        print("GPU: {}  |  Compute {}.{}  |  "
+              "VRAM {:.1f} GB".format(
+              name, cap[0], cap[1], mem))
+        return torch.device("cuda")
+    except Exception as e:
+        print("GPU failed: {} — CPU.".format(e))
+        return torch.device("cpu")
+
+def set_seed(seed):
+    random.seed(seed); np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark     = False
+    os.environ['PYTHONHASHSEED'] = str(seed)
+
+set_seed(SEED)
+device = get_device()
+print("Device:", device)
+
+import torchvision
+print("torchvision:", torchvision.__version__)
+print("torch:       ", torch.__version__)
+
+# ══════════════════════════════════════════════════════════════════
+# PATHS
+# ══════════════════════════════════════════════════════════════════
+BASE_PATH  = "/kaggle/input/datasets/deathtrooper/glaucoma-dataset-eyepacs-airogs-light-v2/eyepac-light-v2-512-jpg"
+TRAIN_PATH = os.path.join(BASE_PATH, "train")
+VALID_PATH = os.path.join(BASE_PATH, "validation")
+TEST_PATH  = os.path.join(BASE_PATH, "test")
+valid_ext  = (".jpg", ".jpeg", ".png", ".bmp")
+
+def load_split(root):
+    class_dirs = sorted([
+        d for d in os.listdir(root)
+        if os.path.isdir(os.path.join(root, d))])
+    assert class_dirs == CLASS_NAMES, \
+        "Expected {}, got {}".format(
+            CLASS_NAMES, class_dirs)
+    paths, labels = [], []
+    for label, cls in enumerate(class_dirs):
+        cls_dir = os.path.join(root, cls)
+        for fname in os.listdir(cls_dir):
+            if fname.lower().endswith(valid_ext):
+                paths.append(
+                    os.path.join(cls_dir, fname))
+                labels.append(label)
+    return paths, labels
+
+X_train, y_train = load_split(TRAIN_PATH)
+X_val,   y_val   = load_split(VALID_PATH)
+X_test,  y_test  = load_split(TEST_PATH)
+print("Train:{}  Val:{}  Test:{}".format(
+      len(X_train), len(X_val), len(X_test)))
+
+train_counts  = Counter(y_train)
+class_weights = torch.tensor(
+    [len(y_train)/(NUM_CLASSES*train_counts[i])
+     for i in range(NUM_CLASSES)],
+    dtype=torch.float).to(device)
+print("Class weights:",
+      class_weights.cpu().numpy())
+
+# ══════════════════════════════════════════════════════════════════
+# TRANSFORMS
+# ══════════════════════════════════════════════════════════════════
+def _make_train_tf(size=224, crop=224):
+    t = [
+        transforms.Resize((size, size)),
+        transforms.RandomResizedCrop(
+            crop, scale=(0.80,1.0)),
+        transforms.RandomHorizontalFlip(p=0.5),
+        transforms.RandomVerticalFlip(p=0.3),
+        transforms.RandomRotation(20),
+        transforms.ColorJitter(
+            brightness=0.3, contrast=0.4,
+            saturation=0.2, hue=0.05),
+        transforms.RandomAffine(
+            degrees=0,
+            translate=(0.05,0.05),
+            scale=(0.95,1.05)),
+        transforms.ToTensor(),
+        transforms.Normalize(
+            [0.485,0.456,0.406],
+            [0.229,0.224,0.225]),
+    ]
+    try:
+        t.append(transforms.RandomErasing(
+            p=0.15, scale=(0.02,0.10)))
+    except AttributeError:
+        pass
+    return transforms.Compose(t)
+
+def _make_val_tf(size=256, crop=224):
+    return transforms.Compose([
+        transforms.Resize((size, size)),
+        transforms.CenterCrop(crop),
+        transforms.ToTensor(),
+        transforms.Normalize(
+            [0.485,0.456,0.406],
+            [0.229,0.224,0.225]),
+    ])
+
+train_tf     = _make_train_tf(256, 224)
+val_tf       = _make_val_tf(256,  224)
+train_tf_299 = _make_train_tf(320, 299)
+val_tf_299   = _make_val_tf(320,  299)
+print("Transforms ready.")
+
+# ══════════════════════════════════════════════════════════════════
+# DATASET & DATALOADER
+# ══════════════════════════════════════════════════════════════════
+class GlaucomaDataset(Dataset):
+    def __init__(self, paths, labels,
+                 transform, return_path=False):
+        self.paths       = paths
+        self.labels      = labels
+        self.transform   = transform
+        self.return_path = return_path
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, idx):
+        try:
+            img = Image.open(
+                self.paths[idx]).convert("RGB")
+            img = self.transform(img)
+        except Exception:
+            idx = random.randint(
+                0, len(self.paths)-1)
+            img = Image.open(
+                self.paths[idx]).convert("RGB")
+            img = self.transform(img)
+        if self.return_path:
+            return (img, self.labels[idx],
+                    self.paths[idx])
+        return img, self.labels[idx]
+
+def seed_worker(wid):
+    np.random.seed(SEED+wid)
+    random.seed(SEED+wid)
+
+def make_loaders(t_tf=None, v_tf=None):
+    if t_tf is None: t_tf = train_tf
+    if v_tf is None: v_tf = val_tf
+    tl = DataLoader(
+        GlaucomaDataset(X_train, y_train, t_tf),
+        batch_size=BATCH_SIZE, shuffle=True,
+        num_workers=2,
+        pin_memory=(device.type=="cuda"),
+        worker_init_fn=seed_worker)
+    vl = DataLoader(
+        GlaucomaDataset(X_val, y_val, v_tf),
+        batch_size=BATCH_SIZE, num_workers=2,
+        pin_memory=(device.type=="cuda"))
+    te = DataLoader(
+        GlaucomaDataset(X_test, y_test, v_tf,
+                        return_path=True),
+        batch_size=BATCH_SIZE, num_workers=2,
+        pin_memory=(device.type=="cuda"))
+    return tl, vl, te
+
+# ══════════════════════════════════════════════════════════════════
+# ██████  ABLATION BUILDING BLOCKS  ██████
+# ══════════════════════════════════════════════════════════════════
+
+class DepthwiseSepConv(nn.Module):
+    """Depthwise-Separable Conv + BN + ReLU."""
+    def __init__(self, in_ch, out_ch, stride=1):
+        super(DepthwiseSepConv, self).__init__()
+        self.dw = nn.Conv2d(
+            in_ch, in_ch, 3,
+            stride=stride, padding=1,
+            groups=in_ch, bias=False)
+        self.pw = nn.Conv2d(
+            in_ch, out_ch, 1, bias=False)
+        self.bn = nn.BatchNorm2d(out_ch)
+
+    def forward(self, x):
+        return F.relu(
+            self.bn(self.pw(self.dw(x))),
+            inplace=True)
+
+class SEBlock(nn.Module):
+    """Squeeze-and-Excitation attention."""
+    def __init__(self, ch, reduction=16):
+        super(SEBlock, self).__init__()
+        self.fc = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(ch, max(ch//reduction, 8)),
+            nn.ReLU(inplace=True),
+            nn.Linear(max(ch//reduction, 8), ch),
+            nn.Sigmoid())
+
+    def forward(self, x):
+        return x * self.fc(x).unsqueeze(
+            -1).unsqueeze(-1)
+
+# ══════════════════════════════════════════════════════════════════
+# ██████  6 ABLATION VARIANTS  ██████
+#
+#  V1 — BasicCNN
+#       Plain 4-block conv stack.
+#       No BN, no DS-Conv, no SE.
+#       Establishes the lowest baseline.
+#
+#  V2 — BasicCNN + BN
+#       Add BatchNorm to every conv block.
+#       Tests normalisation contribution.
+#
+#  V3 — DS-Conv (no BN)
+#       Replace standard conv with
+#       depthwise-separable conv.
+#       Tests param-efficiency w/o BN.
+#
+#  V4 — DS-Conv + BN
+#       DS-Conv with BatchNorm.
+#       Modern lightweight baseline.
+#
+#  V5 — DS-Conv + BN + SE
+#       Add SE channel-attention to block4.
+#       Tests attention contribution.
+#
+#  V6 — V5 + deeper twin-block encoder
+#       + Conv stem + label smoothing.
+#       Full proposed architecture.
+# ══════════════════════════════════════════════════════════════════
+
+# ── V1: Plain CNN ────────────────────────────────────────────────
+class V1_BasicCNN(nn.Module):
+    """Baseline: standard conv, no BN, no DS."""
+    def __init__(self, num_classes=2):
+        super(V1_BasicCNN, self).__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(3,32,3,padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2,2),
+            nn.Conv2d(32,64,3,padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2,2),
+            nn.Conv2d(64,128,3,padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2,2),
+            nn.Conv2d(128,256,3,padding=1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2,2))
+        self.classifier = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(256,128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.5),
+            nn.Linear(128, num_classes))
+
+    def forward(self, x):
+        return self.classifier(self.features(x))
+
+# ── V2: BasicCNN + BN ────────────────────────────────────────────
+class V2_BasicCNN_BN(nn.Module):
+    """V1 + BatchNorm after every conv."""
+    def __init__(self, num_classes=2):
+        super(V2_BasicCNN_BN, self).__init__()
+        def blk(ic, oc):
+            return nn.Sequential(
+                nn.Conv2d(ic,oc,3,padding=1,
+                          bias=False),
+                nn.BatchNorm2d(oc),
+                nn.ReLU(inplace=True),
+                nn.MaxPool2d(2,2))
+        self.features = nn.Sequential(
+            blk(3,32), blk(32,64),
+            blk(64,128), blk(128,256))
+        self.classifier = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(256,128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.5),
+            nn.Linear(128, num_classes))
+
+    def forward(self, x):
+        return self.classifier(self.features(x))
+
+# ── V3: DS-Conv, no BN ───────────────────────────────────────────
+class _DSNoBN(nn.Module):
+    def __init__(self, ic, oc):
+        super(_DSNoBN, self).__init__()
+        self.dw = nn.Conv2d(
+            ic, ic, 3, padding=1,
+            groups=ic, bias=False)
+        self.pw = nn.Conv2d(ic, oc, 1, bias=True)
+
+    def forward(self, x):
+        return F.relu(
+            self.pw(self.dw(x)), inplace=True)
+
+class V3_DSConvNet(nn.Module):
+    """Depthwise-separable conv, no BN."""
+    def __init__(self, num_classes=2):
+        super(V3_DSConvNet, self).__init__()
+        self.features = nn.Sequential(
+            _DSNoBN(3,32),   nn.MaxPool2d(2,2),
+            _DSNoBN(32,64),  nn.MaxPool2d(2,2),
+            _DSNoBN(64,128), nn.MaxPool2d(2,2),
+            _DSNoBN(128,256),nn.MaxPool2d(2,2))
+        self.classifier = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(256,128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.5),
+            nn.Linear(128, num_classes))
+
+    def forward(self, x):
+        return self.classifier(self.features(x))
+
+# ── V4: DS-Conv + BN ─────────────────────────────────────────────
+class V4_DSConvNet_BN(nn.Module):
+    """DS-Conv with BatchNorm — modern lightweight."""
+    def __init__(self, num_classes=2):
+        super(V4_DSConvNet_BN, self).__init__()
+        def blk(ic, oc):
+            return nn.Sequential(
+                DepthwiseSepConv(ic, oc),
+                nn.MaxPool2d(2,2))
+        self.features = nn.Sequential(
+            blk(3,32), blk(32,64),
+            blk(64,128), blk(128,256))
+        self.classifier = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(256,128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.5),
+            nn.Linear(128, num_classes))
+
+    def forward(self, x):
+        return self.classifier(self.features(x))
+
+# ── V5: DS-Conv + BN + SE ────────────────────────────────────────
+class V5_DSConvNet_BN_SE(nn.Module):
+    """V4 + SE channel attention on block4."""
+    def __init__(self, num_classes=2):
+        super(V5_DSConvNet_BN_SE, self).__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(3,32,3,padding=1,bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2,2))
+        self.block2 = nn.Sequential(
+            DepthwiseSepConv(32,64),
+            nn.MaxPool2d(2,2))
+        self.block3 = nn.Sequential(
+            DepthwiseSepConv(64,128),
+            nn.MaxPool2d(2,2))
+        self.block4 = nn.Sequential(
+            DepthwiseSepConv(128,256),
+            DepthwiseSepConv(256,256))
+        self.se    = SEBlock(256, 16)
+        self.pool4 = nn.MaxPool2d(2,2)
+        self.classifier = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(256,128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.5),
+            nn.Linear(128, num_classes))
+
+    def forward(self, x):
+        x = self.stem(x)
+        x = self.block2(x)
+        x = self.block3(x)
+        x = self.block4(x)
+        x = self.se(x)
+        x = self.pool4(x)
+        return self.classifier(x)
+
+# ── V6: GlaucomaNet-Lite — PROPOSED MODEL ────────────────────────
+class V6_GlaucomaNetLite(nn.Module):
+    """
+    Full proposed model.
+    V5 + twin DS-Conv blocks in encoder
+    + Conv stem + label-smoothing training.
+    ~1.1 M parameters.
+    GradCAM target: block4_conv[1].pw
+    """
+    def __init__(self, num_classes=2,
+                 drop_rate=0.5):
+        super(V6_GlaucomaNetLite, self).__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(3,32,3,padding=1,bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2,2))
+        self.block2 = nn.Sequential(
+            DepthwiseSepConv(32,64),
+            DepthwiseSepConv(64,64),
+            nn.MaxPool2d(2,2))
+        self.block3 = nn.Sequential(
+            DepthwiseSepConv(64,128),
+            DepthwiseSepConv(128,128),
+            nn.MaxPool2d(2,2))
+        self.block4_conv = nn.Sequential(
+            DepthwiseSepConv(128,256),
+            DepthwiseSepConv(256,256))
+        self.block4_se   = SEBlock(256, 16)
+        self.block4_pool = nn.MaxPool2d(2,2)
+        self.gap         = nn.AdaptiveAvgPool2d(1)
+        self.classifier  = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(256,128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(drop_rate),
+            nn.Linear(128, num_classes))
+        self._init_weights()
+
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(
+                    m.weight, mode='fan_out',
+                    nonlinearity='relu')
+            elif isinstance(m, nn.BatchNorm2d):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias,   0)
+            elif isinstance(m, nn.Linear):
+                nn.init.normal_(
+                    m.weight, 0, 0.01)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+
+    def forward(self, x):
+        x = self.stem(x)
+        x = self.block2(x)
+        x = self.block3(x)
+        x = self.block4_conv(x)
+        self._last_conv_out = x
+        x = self.block4_se(x)
+        x = self.block4_pool(x)
+        x = self.gap(x)
+        return self.classifier(x)
+
+# ── Ablation registry ────────────────────────────────────────────
+# (name, class, description, label_smoothing,
+#  gradcam_getter_fn_or_None)
+def _v6_gcl(m): return m.block4_conv[1].pw
+
+ABLATION_VARIANTS = [
+    ("V1-BasicCNN",
+     V1_BasicCNN,
+     "Plain Conv (no BN, no DS, no SE)",
+     0.0, None),
+    ("V2-BasicCNN+BN",
+     V2_BasicCNN_BN,
+     "+ BatchNorm",
+     0.0, None),
+    ("V3-DSConvNet",
+     V3_DSConvNet,
+     "+ Depthwise-Separable Conv (no BN)",
+     0.0, None),
+    ("V4-DSConvNet+BN",
+     V4_DSConvNet_BN,
+     "+ BatchNorm on DS-Conv",
+     0.0, None),
+    ("V5-DSConv+BN+SE",
+     V5_DSConvNet_BN_SE,
+     "+ Squeeze-Excitation Attention",
+     0.0, None),
+    ("V6-GlaucomaNetLite",
+     V6_GlaucomaNetLite,
+     "+ Deeper Blocks + LabelSmoothing (Ours)",
+     0.05, _v6_gcl),
+]
+
+# ══════════════════════════════════════════════════════════════════
+# PRETRAINED MODEL BUILDERS
+# ══════════════════════════════════════════════════════════════════
+def _build_resnet50():
+    m    = models.resnet50(pretrained=True)
+    in_f = m.fc.in_features
+    m.fc = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    return m, m.layer4[-1].conv3, False
+
+def _build_densenet121():
+    m    = models.densenet121(pretrained=True)
+    in_f = m.classifier.in_features
+    m.classifier = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    gcl = m.features.denseblock4.denselayer16.conv2
+    return m, gcl, False
+
+def _build_vgg16_bn():
+    m    = models.vgg16_bn(pretrained=True)
+    in_f = m.classifier[6].in_features
+    m.classifier[6] = nn.Linear(in_f, NUM_CLASSES)
+    return m, m.features[-3], False
+
+def _build_inception_v3():
+    m    = models.inception_v3(
+        pretrained=True, aux_logits=False)
+    in_f = m.fc.in_features
+    m.fc = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    return m, m.Mixed_7c, True
+
+def _build_mobilenet_v3_large():
+    m    = models.mobilenet_v3_large(
+        pretrained=True)
+    in_f = m.classifier[3].in_features
+    m.classifier[3] = nn.Linear(in_f, NUM_CLASSES)
+    return m, m.features[-1][0], False
+
+def _build_efficientnet_b3():
+    m    = models.efficientnet_b3(pretrained=True)
+    in_f = m.classifier[1].in_features
+    m.classifier = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    return m, m.features[-1][0], False
+
+def _build_regnet_y_8gf():
+    m    = models.regnet_y_8gf(pretrained=True)
+    in_f = m.fc.in_features
+    m.fc = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    try:
+        gcl = m.trunk_output[-1].block4[-1].f.c
+    except Exception:
+        gcl = None
+    return m, gcl, False
+
+def _build_mnasnet1_0():
+    m    = models.mnasnet1_0(pretrained=True)
+    in_f = m.classifier[1].in_features
+    m.classifier[1] = nn.Linear(in_f, NUM_CLASSES)
+    try:    gcl = m.layers[-1]
+    except: gcl = None
+    return m, gcl, False
+
+def _build_shufflenet_v2_x1_0():
+    m    = models.shufflenet_v2_x1_0(
+        pretrained=True)
+    in_f = m.fc.in_features
+    m.fc = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    try:    gcl = m.conv5[0]
+    except: gcl = None
+    return m, gcl, False
+
+def _build_squeezenet1_1():
+    m = models.squeezenet1_1(pretrained=True)
+    m.classifier[1] = nn.Conv2d(
+        512, NUM_CLASSES, kernel_size=1)
+    m.num_classes = NUM_CLASSES
+    try:    gcl = m.features[-1].expand3x3
+    except: gcl = None
+    return m, gcl, False
+
+def _build_alexnet():
+    m    = models.alexnet(pretrained=True)
+    in_f = m.classifier[6].in_features
+    m.classifier[6] = nn.Linear(in_f, NUM_CLASSES)
+    return m, m.features[-3], False
+
+def _build_convnext_tiny():
+    m    = models.convnext_tiny(pretrained=True)
+    in_f = m.classifier[2].in_features
+    m.classifier[2] = nn.Linear(in_f, NUM_CLASSES)
+    try:    gcl = m.features[-1][-1].block[0]
+    except: gcl = None
+    return m, gcl, False
+
+def _build_vit_b_16():
+    m    = models.vit_b_16(pretrained=True)
+    in_f = m.heads.head.in_features
+    m.heads.head = nn.Linear(in_f, NUM_CLASSES)
+    return m, None, False
+
+def _build_swin_t():
+    m    = models.swin_t(pretrained=True)
+    in_f = m.head.in_features
+    m.head = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    return m, None, False
+
+def _build_maxvit_t():
+    m    = models.maxvit_t(pretrained=True)
+    in_f = m.classifier[5].in_features
+    m.classifier[5] = nn.Linear(in_f, NUM_CLASSES)
+    return m, None, False
+
+def _build_efficientnet_v2_s():
+    m    = models.efficientnet_v2_s(pretrained=True)
+    in_f = m.classifier[1].in_features
+    m.classifier = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    return m, m.features[-1][0], False
+
+def _build_wide_resnet50_2():
+    m    = models.wide_resnet50_2(pretrained=True)
+    in_f = m.fc.in_features
+    m.fc = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    return m, m.layer4[-1].conv3, False
+
+def _build_resnext50_32x4d():
+    m    = models.resnext50_32x4d(pretrained=True)
+    in_f = m.fc.in_features
+    m.fc = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    return m, m.layer4[-1].conv3, False
+
+def _build_googlenet():
+    m    = models.googlenet(
+        pretrained=True, aux_logits=False)
+    in_f = m.fc.in_features
+    m.fc = nn.Sequential(
+        nn.Dropout(0.4),
+        nn.Linear(in_f, NUM_CLASSES))
+    try:    gcl = m.inception5b.branch4[-1]
+    except: gcl = None
+    return m, gcl, False
+
+_MODEL_REGISTRY = [
+    ("AlexNet",          _build_alexnet,
+     "alexnet"),
+    ("VGG-16-BN",        _build_vgg16_bn,
+     "vgg16_bn"),
+    ("GoogLeNet",        _build_googlenet,
+     "googlenet"),
+    ("SqueezeNet1.1",    _build_squeezenet1_1,
+     "squeezenet1_1"),
+    ("ResNet-50",        _build_resnet50,
+     "resnet50"),
+    ("Wide-ResNet-50",   _build_wide_resnet50_2,
+     "wide_resnet50_2"),
+    ("ResNeXt-50-32x4d", _build_resnext50_32x4d,
+     "resnext50_32x4d"),
+    ("DenseNet-121",     _build_densenet121,
+     "densenet121"),
+    ("InceptionV3",      _build_inception_v3,
+     "inception_v3"),
+    ("MobileNetV3-L",    _build_mobilenet_v3_large,
+     "mobilenet_v3_large"),
+    ("MNASNet-1.0",      _build_mnasnet1_0,
+     "mnasnet1_0"),
+    ("ShuffleNetV2-x1",  _build_shufflenet_v2_x1_0,
+     "shufflenet_v2_x1_0"),
+    ("EfficientNet-B3",  _build_efficientnet_b3,
+     "efficientnet_b3"),
+    ("EfficientNetV2-S", _build_efficientnet_v2_s,
+     "efficientnet_v2_s"),
+    ("RegNet-Y-8GF",     _build_regnet_y_8gf,
+     "regnet_y_8gf"),
+    ("ViT-B/16",         _build_vit_b_16,
+     "vit_b_16"),
+    ("Swin-T",           _build_swin_t,
+     "swin_t"),
+    ("ConvNeXt-T",       _build_convnext_tiny,
+     "convnext_tiny"),
+    ("MaxViT-T",         _build_maxvit_t,
+     "maxvit_t"),
+]
+
+_available   = [(n,f) for n,f,a in
+                _MODEL_REGISTRY if _has_model(a)]
+_BUILDER_MAP = {n:f for n,f in _available}
+
+_GROUP_TARGETS = [
+    ("Classic",
+     ["VGG-16-BN","AlexNet",
+      "SqueezeNet1.1","GoogLeNet"]),
+    ("Residual",
+     ["ResNet-50","Wide-ResNet-50",
+      "ResNeXt-50-32x4d"]),
+    ("Dense/Compact",
+     ["DenseNet-121","MobileNetV3-L",
+      "ShuffleNetV2-x1","MNASNet-1.0"]),
+    ("NAS/Scaling",
+     ["EfficientNet-B3","EfficientNetV2-S",
+      "RegNet-Y-8GF"]),
+    ("Transformer",
+     ["Swin-T","ViT-B/16",
+      "ConvNeXt-T","MaxViT-T"]),
+    ("InceptionFamily",
+     ["InceptionV3","GoogLeNet"]),
+]
+
+def _pick_diverse_6():
+    selected = []; used = set()
+    for _, candidates in _GROUP_TARGETS:
+        for cname in candidates:
+            if cname in _BUILDER_MAP and \
+                    cname not in used:
+                selected.append(cname)
+                used.add(cname)
+                break
+        if len(selected) == 6: break
+    for n,_ in _available:
+        if len(selected) >= 6: break
+        if n not in used:
+            selected.append(n); used.add(n)
+    return selected[:6]
+
+PRETRAINED_NAMES = _pick_diverse_6()
+
+grp_map = {}
+for grp_label, candidates in _GROUP_TARGETS:
+    for c in candidates: grp_map[c] = grp_label
+
+print("\nDiverse pretrained models selected:")
+print("-"*55)
+for i,n in enumerate(PRETRAINED_NAMES):
+    grp = grp_map.get(n, "Other")
+    print("  {}. {:25s} [{}]".format(i+1,n,grp))
+print("-"*55)
+
+def build_pretrained(name):
+    m, gcl, needs299 = _BUILDER_MAP[name]()
+    return m.to(device), gcl, needs299
+
+# ══════════════════════════════════════════════════════════════════
+# GRAD-CAM++
+# ══════════════════════════════════════════════════════════════════
+class GradCAMPlusPlus(object):
+    def __init__(self, model, target_layer):
+        self.model        = model
+        self.target_layer = target_layer
+        self.gradients    = None
+        self.activations  = None
+        self._hooks       = []
+
+        def fwd(m,i,o):
+            self.activations = o.detach()
+        def bwd(m,gi,go):
+            self.gradients = go[0].detach()
+
+        self._hooks.append(
+            target_layer.register_forward_hook(fwd))
+        try:
+            self._hooks.append(
+                target_layer
+                .register_full_backward_hook(bwd))
+        except AttributeError:
+            self._hooks.append(
+                target_layer.register_backward_hook(
+                    lambda m,gi,go:
+                        bwd(m,gi,go)))
+
+    def remove_hooks(self):
+        for h in self._hooks: h.remove()
+
+    def generate(self, inp, target_class):
+        self.model.eval()
+        inp = inp.to(device)
+        inp.requires_grad_(True)
+        out = self.model(inp)
+        self.model.zero_grad()
+        out[0, target_class].backward()
+        g  = self.gradients
+        a  = self.activations
+        g2 = g**2; g3 = g**3
+        denom = (2*g2 +
+                 a.sum(dim=(2,3),
+                       keepdim=True)*g3 + 1e-8)
+        alpha = g2 / denom
+        w = (alpha*F.relu(g)).sum(
+            dim=(2,3), keepdim=True)
+        cam = F.relu(
+            (w*a).sum(dim=1, keepdim=True))
+        cam = cam.squeeze().cpu().numpy()
+        mn,mx = cam.min(), cam.max()
+        return (cam-mn)/(mx-mn+1e-8)
+
+# ══════════════════════════════════════════════════════════════════
+# METRICS TRACKER
+# ══════════════════════════════════════════════════════════════════
+class MetricsTracker(object):
+    def __init__(self):
+        self.train_losses = []
+        self.val_losses   = []
+        self.train_accs   = []
+        self.val_accs     = []
+        self.lrs          = []
+        self.epoch_times  = []
+        self.batch_losses = []
+        self.batch_accs   = []
+
+    def update_batch(self, loss, acc):
+        self.batch_losses.append(loss)
+        self.batch_accs.append(acc)
+
+    def update_epoch(self, tl,vl,ta,va,lr,et):
+        self.train_losses.append(tl)
+        self.val_losses.append(vl)
+        self.train_accs.append(ta)
+        self.val_accs.append(va)
+        self.lrs.append(lr)
+        self.epoch_times.append(et)
+
+# ══════════════════════════════════════════════════════════════════
+# GRAD-CAM++ VISUALIZATION
+# ══════════════════════════════════════════════════════════════════
+def _save_gradcam(model, layer, model_name,
+                  res, v_tf_used):
+    gc = GradCAMPlusPlus(model, layer)
+    selected = []
+    for c in range(NUM_CLASSES):
+        hits = [i for i in range(len(res['y_true']))
+                if (res['y_true'][i]==c and
+                    res['y_pred'][i]==c)]
+        random.shuffle(hits)
+        selected.extend(
+            hits[:GRADCAM_N//NUM_CLASSES])
+    random.shuffle(selected)
+    selected = selected[:GRADCAM_N]
+    rp=5; nf=int(np.ceil(len(selected)/rp)); si=0
+    for fi in range(nf):
+        batch = selected[si:si+rp]
+        n     = len(batch)
+        fig, axes = plt.subplots(
+            n, 3, figsize=(12,n*4))
+        if n==1: axes = axes[np.newaxis,:]
+        for row, idx in enumerate(batch):
+            ip  = res['img_paths'][idx]
+            tc  = CLASS_NAMES[res['y_true'][idx]]
+            pc  = CLASS_NAMES[res['y_pred'][idx]]
+            sc  = res['y_scores'][
+                idx, res['y_pred'][idx]]
+            orig = np.array(
+                Image.open(ip).convert("RGB")
+                .resize((224,224)))
+            inp_t = v_tf_used(
+                Image.open(ip).convert("RGB")
+            ).unsqueeze(0)
+            cam   = gc.generate(
+                inp_t, int(res['y_pred'][idx]))
+            cam_r = cv2.resize(cam,(224,224))
+            hm    = cv2.cvtColor(
+                cv2.applyColorMap(
+                    np.uint8(255*cam_r),
+                    cv2.COLORMAP_JET),
+                cv2.COLOR_BGR2RGB)
+            overlay = np.uint8(
+                0.55*orig + 0.45*hm)
+            axes[row,0].imshow(orig)
+            axes[row,0].set_title(
+                "True:{}\n{}".format(
+                    tc,
+                    os.path.basename(ip)[:20]),
+                fontsize=8)
+            axes[row,1].imshow(overlay)
+            axes[row,1].set_title(
+                "Grad-CAM++\nPred:{} ({:.2f})"
+                .format(pc,sc), fontsize=8)
+            axes[row,2].imshow(
+                cam_r>=0.5, cmap='hot')
+            axes[row,2].set_title(
+                "Activation (thr=0.5)",
+                fontsize=8)
+            for ax in axes[row]: ax.axis('off')
+        safe = (model_name.lower()
+                .replace(' ','_')
+                .replace('/','_'))
+        plt.suptitle(
+            "{} -- Grad-CAM++ (SEED={})".format(
+                model_name, SEED),
+            fontsize=13, fontweight='bold',
+            y=1.01)
+        plt.tight_layout()
+        fname = "gradcam_{}_fig{}.png".format(
+            safe, fi+1)
+        plt.savefig(fname, dpi=300,
+                    bbox_inches='tight',
+                    facecolor='white')
+        print("  Saved:", fname)
+        plt.show(); si+=rp
+    gc.remove_hooks()
+
+# ══════════════════════════════════════════════════════════════════
+# PER-MODEL TRAINING CURVES
+# ══════════════════════════════════════════════════════════════════
+def _plot_model_curves(res):
+    mn = res['model_name']
+    mt = res['metrics_tracker']
+    er = range(1, len(mt.train_losses)+1)
+    fig, axes = plt.subplots(2,2,figsize=(14,10))
+    fig.suptitle(
+        "{} -- Training Diagnostics".format(mn),
+        fontsize=14, fontweight='bold')
+
+    ax = axes[0,0]
+    ax.plot(mt.batch_losses,'b-',
+            alpha=0.2,lw=0.5)
+    win = min(50, max(
+        1, len(mt.batch_losses)//10))
+    if win>1:
+        sm = np.convolve(
+            mt.batch_losses,
+            np.ones(win)/win, mode='valid')
+        ax.plot(
+            range(win-1,len(mt.batch_losses)),
+            sm,'r-',lw=2,
+            label='Smooth(w={})'.format(win))
+        ax.legend(fontsize=9)
+    ax.set_xlabel('Batch')
+    ax.set_ylabel('Loss')
+    ax.set_title('Batch Loss')
+    ax.grid(True, alpha=0.4, ls='--')
+
+    ax = axes[0,1]
+    ax.plot(er,mt.train_losses,'b-o',
+            label='Train',ms=4)
+    ax.plot(er,mt.val_losses,'r-s',
+            label='Val',ms=4)
+    ax.set_xlabel('Epoch')
+    ax.set_ylabel('Loss')
+    ax.set_title('Epoch Loss')
+    ax.legend()
+    ax.grid(True, alpha=0.4, ls='--')
+
+    ax = axes[1,0]
+    ax.plot(er,mt.train_accs,'b-o',
+            label='Train',ms=4)
+    ax.plot(er,mt.val_accs,'r-s',
+            label='Val',ms=4)
+    ax.set_xlabel('Epoch')
+    ax.set_ylabel('Accuracy (%)')
+    ax.set_title('Accuracy')
+    ax.legend(loc='lower right')
+    ax.grid(True, alpha=0.4, ls='--')
+
+    ax = axes[1,1]
+    ax.plot(er,mt.lrs,'g-o',ms=4)
+    ax.set_xlabel('Epoch')
+    ax.set_ylabel('LR')
+    ax.set_title('LR Schedule')
+    ax.set_yscale('log')
+    ax.grid(True, alpha=0.4, ls='--',
+            which='both')
+
+    plt.tight_layout()
+    safe = (mn.lower()
+            .replace(' ','_')
+            .replace('/','_'))
+    fname = "curves_{}.png".format(safe)
+    plt.savefig(fname, dpi=600,
+                bbox_inches='tight',
+                facecolor='white')
+    print("  Saved:", fname); plt.show()
+
+# ══════════════════════════════════════════════════════════════════
+# CORE TRAIN + EVAL  (shared by both studies)
+# ══════════════════════════════════════════════════════════════════
+def run_model(model_name, model,
+              train_loader, val_loader,
+              test_loader, gradcam_layer=None,
+              v_tf_used=None,
+              label_smoothing=0.05,
+              save_gradcam=True):
+    if v_tf_used is None: v_tf_used = val_tf
+    set_seed(SEED)
+    criterion = LabelSmoothingCrossEntropy(
+        smoothing=label_smoothing,
+        weight=class_weights)
+    optimizer = optim.AdamW(
+        model.parameters(), lr=1e-3,
+        weight_decay=0.02, betas=(0.9,0.999))
+    scheduler = OneCycleLR(
+        optimizer, max_lr=3e-3,
+        epochs=NUM_EPOCHS,
+        steps_per_epoch=len(train_loader),
+        pct_start=0.1, anneal_strategy='cos',
+        div_factor=10, final_div_factor=100)
+
+    mt           = MetricsTracker()
+    best_auc     = 0.0
+    patience_ctr = 0
+    safe_name    = (model_name.lower()
+                    .replace(' ','_')
+                    .replace('/','_'))
+    ckpt_path    = "best_{}.pth".format(safe_name)
+    total_params = sum(
+        p.numel() for p in model.parameters())
+    train_params = sum(
+        p.numel() for p in model.parameters()
+        if p.requires_grad)
+
+    print("\n"+"="*65)
+    print("  {}  |  Params: {:,}".format(
+          model_name, total_params))
+    print("="*65)
+
+    t0_total = time.time()
+    for epoch in range(NUM_EPOCHS):
+        t0 = time.time()
+        model.train()
+        total, correct, loss_sum = 0, 0, 0.0
+        pbar = tqdm(
+            train_loader,
+            desc="[{}] Ep{}/{}".format(
+                model_name, epoch+1,
+                NUM_EPOCHS),
+            leave=False,
+            dynamic_ncols=True)
+        for x,y in pbar:
+            x,y = x.to(device), y.to(device)
+            optimizer.zero_grad()
+            out  = model(x)
+            loss = criterion(out, y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), 1.0)
+            optimizer.step(); scheduler.step()
+            loss_sum += loss.item()
+            with torch.no_grad():
+                bc = (out.argmax(1)==y
+                      ).sum().item()
+                correct+=bc; total+=y.size(0)
+                mt.update_batch(
+                    loss.item(),
+                    100*bc/y.size(0))
+            pbar.set_postfix({
+                'loss':'{:.4f}'.format(
+                    loss.item()),
+                'acc': '{:.1f}%'.format(
+                    100*correct/total)})
+
+        cur_lr = optimizer.param_groups[0]['lr']
+        tl = loss_sum / len(train_loader)
+        ta = 100 * correct / total
+
+        model.eval()
+        vl_sum, vc, vn = 0.0, 0, 0
+        vp, vt = [], []
+        with torch.no_grad():
+            for x,y in val_loader:
+                x,y = x.to(device), y.to(device)
+                out  = model(x)
+                vl_sum += criterion(out,y).item()
+                vp.extend(
+                    F.softmax(out,dim=1)[:,1]
+                    .cpu().numpy())
+                vc += (out.argmax(1)==y
+                       ).sum().item()
+                vn += y.size(0)
+                vt.extend(y.cpu().numpy())
+        vl  = vl_sum / len(val_loader)
+        va  = 100 * vc / vn
+        try:    vauc = roc_auc_score(vt, vp)
+        except: vauc = 0.5
+        mt.update_epoch(tl,vl,ta,va,cur_lr,
+                        time.time()-t0)
+
+        if vauc > best_auc:
+            best_auc = vauc
+            torch.save({
+                'epoch':epoch,
+                'model_state_dict':
+                    model.state_dict(),
+                'val_auc': vauc,
+                'val_acc': va,
+                'seed':    SEED,
+            }, ckpt_path)
+            patience_ctr = 0; mark = " *BEST*"
+        else:
+            patience_ctr += 1; mark = ""
+
+        print("  Ep{:02d} | LR:{:.2e} | "
+              "TrLoss:{:.4f} | "
+              "ValAcc:{:.2f}% | "
+              "ValAUC:{:.4f}{}".format(
+              epoch+1,cur_lr,tl,va,vauc,mark))
+        if patience_ctr >= EARLY_STOP:
+            print("  Early stop @ ep{}".format(
+                  epoch+1))
+            break
+
+    train_time = time.time() - t0_total
+    ckpt = safe_load(ckpt_path)
+    model.load_state_dict(
+        ckpt['model_state_dict'])
+    print("  Loaded best "
+          "(ep{}  AUC={:.4f})".format(
+          ckpt['epoch']+1, ckpt['val_auc']))
+
+    def tta(m, x):
+        return torch.stack([
+            F.softmax(m(x), dim=1),
+            F.softmax(
+                m(torch.flip(x,[3])), dim=1),
+            F.softmax(
+                m(torch.flip(x,[2])), dim=1),
+        ]).mean(0)
+
+    model.eval()
+    yt,yp,ys,it,ip = [],[],[],[],[]
+    t0t = time.time()
+    with torch.no_grad():
+        for x,y,paths in tqdm(
+                test_loader,
+                desc="  Test {}".format(
+                    model_name),
+                leave=True,
+                dynamic_ncols=True):
+            x  = x.to(device)
+            t0 = time.time()
+            p  = tta(model, x)
+            dt = time.time()-t0
+            it.extend([dt/x.size(0)]*x.size(0))
+            ys.extend(p.cpu().numpy())
+            yp.extend(p.argmax(1).cpu().numpy())
+            yt.extend(y.numpy())
+            ip.extend(paths)
+    ttt = time.time()-t0t
+
+    yt=np.array(yt); yp=np.array(yp)
+    ys=np.array(ys); yr=ys[:,1]
+    it=np.array(it)
+    m_all = compute_all_metrics(yt, yp, yr)
+
+    res = {
+        'model_name':       model_name,
+        'metrics':          m_all,
+        'accuracy':         m_all['Accuracy(%)'],
+        'precision':        m_all['Precision(PPV)'],
+        'recall':           m_all['Sensitivity(TPR)'],
+        'specificity':      m_all['Specificity(TNR)'],
+        'f1':               m_all['F1'],
+        'roc_auc':          m_all['AUC-ROC'],
+        'avg_precision':    m_all['PR-AUC'],
+        'mcc':              m_all['MCC'],
+        'kappa':            m_all['CohenKappa'],
+        'bal_acc':          m_all['BalancedAcc'],
+        'fpr':              m_all['FPR'],
+        'fnr':              m_all['FNR'],
+        'npv':              m_all['NPV'],
+        'f2':               m_all['F2'],
+        'f05':              m_all['F0.5'],
+        'brier':            m_all['BrierScore'],
+        'logloss':          m_all['LogLoss'],
+        'informedness':     m_all['Informedness(J)'],
+        'markedness':       m_all['Markedness'],
+        'confusion_matrix': confusion_matrix(yt,yp),
+        'y_true':yt,'y_pred':yp,
+        'y_prob_rg':yr,'y_scores':ys,
+        'img_paths':ip,
+        'metrics_tracker':  mt,
+        'train_time_min':   train_time/60,
+        'avg_inf_ms':       np.mean(it)*1000,
+        'throughput':       len(yt)/ttt,
+        'total_params':     total_params,
+        'trainable_params': train_params,
+        'best_epoch':       ckpt['epoch']+1,
+        'best_val_auc':     ckpt['val_auc'],
+    }
+
+    print("\n  Extended Metrics:")
+    print("  "+"-"*40)
+    for k,v in m_all.items():
+        print("    {:<22}: {}".format(k,v))
+    print(safe_clf_report(yt, yp, CLASS_NAMES))
+
+    if gradcam_layer is not None and save_gradcam:
+        _save_gradcam(model, gradcam_layer,
+                      model_name, res, v_tf_used)
+    _plot_model_curves(res)
+    return res
+
+# ══════════════════════════════════════════════════════════════════
+# CSV HELPER
+# ══════════════════════════════════════════════════════════════════
+def results_to_df(results_list,
+                  category_col=None):
+    rows = []
+    for i,r in enumerate(results_list):
+        row = {'Model': r['model_name']}
+        if category_col is not None:
+            row['Category'] = category_col[i]
+        row.update(r['metrics'])
+        row['Params(M)']         = round(
+            r['total_params']/1e6, 3)
+        row['Train_Time(min)']   = round(
+            r['train_time_min'], 2)
+        row['Inf_ms']            = round(
+            r['avg_inf_ms'], 3)
+        row['Throughput(img/s)'] = round(
+            r['throughput'], 1)
+        row['Best_Epoch']        = r['best_epoch']
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+# ══════════════════════════════════════════════════════════════════
+# ███  PART 1 — PRETRAINED MODEL COMPARISON  ███
+# ══════════════════════════════════════════════════════════════════
+print("\n\n"+"#"*65)
+print("  PART 1: PRETRAINED MODEL COMPARISON")
+print("  Models:", PRETRAINED_NAMES)
+print("#"*65)
+
+pretrained_results = []
+for mname in PRETRAINED_NAMES:
+    set_seed(SEED)
+    m, gcl, needs299 = build_pretrained(mname)
+    if needs299:
+        tl,vl,te = make_loaders(
+            t_tf=train_tf_299,
+            v_tf=val_tf_299)
+        v_tf_used = val_tf_299
+        print("  [{}] 299x299".format(mname))
+    else:
+        tl,vl,te  = make_loaders()
+        v_tf_used = val_tf
+    res = run_model(
+        mname, m, tl, vl, te,
+        gradcam_layer=gcl,
+        v_tf_used=v_tf_used,
+        label_smoothing=0.05)
+    pretrained_results.append(res)
+    del m; torch.cuda.empty_cache()
+
+df_pt = results_to_df(pretrained_results)
+df_pt.to_csv("results_pretrained_models.csv",
+             index=False)
+print("\nSaved: results_pretrained_models.csv")
+
+# ══════════════════════════════════════════════════════════════════
+# ███  PART 2 — ABLATION STUDY  ███
+# ══════════════════════════════════════════════════════════════════
+print("\n\n"+"#"*65)
+print("  PART 2: ABLATION STUDY — V1 → V6")
+print("  (GlaucomaNet-Lite component analysis)")
+print("#"*65)
+print("\n  Variants:")
+for vname,_,vdesc,_,_ in ABLATION_VARIANTS:
+    print("    {:22s}  {}".format(vname,vdesc))
+print()
+
+ablation_results = []
+for vname, vclass, vdesc, ls, gcl_fn \
+        in ABLATION_VARIANTS:
+    set_seed(SEED)
+    m   = vclass(num_classes=NUM_CLASSES).to(device)
+    gcl = gcl_fn(m) if gcl_fn else None
+    tl, vl, te = make_loaders()
+    res = run_model(
+        vname, m, tl, vl, te,
+        gradcam_layer=gcl,
+        v_tf_used=val_tf,
+        label_smoothing=ls)
+    res['description'] = vdesc
+    ablation_results.append(res)
+    del m; torch.cuda.empty_cache()
+
+df_abl = results_to_df(ablation_results)
+df_abl.insert(1,'Description',
+    [r['description'] for r in ablation_results])
+df_abl.to_csv("results_ablation_study.csv",
+              index=False)
+print("\nSaved: results_ablation_study.csv")
+
+# ══════════════════════════════════════════════════════════════════
+# MASTER CSV
+# ══════════════════════════════════════════════════════════════════
+df_all = results_to_df(
+    pretrained_results + ablation_results,
+    category_col=(
+        ['Pretrained']*len(pretrained_results) +
+        ['Ablation']  *len(ablation_results)))
+df_all.to_csv("results_ALL_models.csv",
+              index=False)
+print("Saved: results_ALL_models.csv")
+
+# ══════════════════════════════════════════════════════════════════
+# PALETTES
+# ══════════════════════════════════════════════════════════════════
+PAL_PT = [
+    '#1f77b4','#ff7f0e','#2ca02c',
+    '#d62728','#9467bd','#8c564b',
+][:len(pretrained_results)]
+
+PAL_ABL = [
+    '#aec7e8','#ffbb78','#98df8a',
+    '#ff9896','#c5b0d5','#b40000',
+]   # V6 deep red = proposed model
+
+# ══════════════════════════════════════════════════════════════════
+# PLOT HELPERS
+# ══════════════════════════════════════════════════════════════════
+def _grouped_bar(results, palette, title, fname,
+                 ylim=(0,1.28)):
+    mlabels = ['Acc(%/100)','Precision',
+               'Sensitivity','Specificity',
+               'F1','AUC-ROC','PR-AUC']
+    data = [
+        [r['accuracy']/100  for r in results],
+        [r['precision']     for r in results],
+        [r['recall']        for r in results],
+        [r['specificity']   for r in results],
+        [r['f1']            for r in results],
+        [r['roc_auc']       for r in results],
+        [r['avg_precision'] for r in results],
+    ]
+    x   = np.arange(len(mlabels))
+    n_m = len(results)
+    w   = 0.12
+    off = np.linspace(
+        -(n_m-1)/2*w,(n_m-1)/2*w,n_m)
+    fig,ax = plt.subplots(figsize=(18,7))
+    for i,(r,col) in enumerate(
+            zip(results,palette)):
+        vals = [data[j][i]
+                for j in range(len(mlabels))]
+        bars = ax.bar(
+            x+off[i], vals, w,
+            label=r['model_name'],
+            color=col, edgecolor='black',
+            lw=0.6, alpha=0.92)
+        for bar,val in zip(bars,vals):
+            ax.text(
+                bar.get_x()+bar.get_width()/2,
+                bar.get_height()+0.004,
+                '{:.3f}'.format(val),
+                ha='center', va='bottom',
+                fontsize=5.5, rotation=90,
+                fontweight='bold', color=col)
+    ax.set_xticks(x)
+    ax.set_xticklabels(mlabels, fontsize=11)
+    ax.set_ylim(*ylim)
+    ax.set_ylabel('Score',fontsize=13,
+                  fontweight='bold')
+    ax.set_title(title,fontsize=15,
+                 fontweight='bold',pad=12)
+    ax.legend(loc='upper right',fontsize=8,
+              ncol=2,framealpha=0.9)
+    ax.grid(True,alpha=0.35,ls='--',axis='y')
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    plt.tight_layout()
+    plt.savefig(fname,dpi=600,
+                bbox_inches='tight',
+                facecolor='white')
+    print("Saved:",fname); plt.show()
+
+def _roc_plot(results, palette, title, fname):
+    fig,ax = plt.subplots(figsize=(8,7))
+    for r,col in zip(results,palette):
+        fpr_c,tpr_c,_ = roc_curve(
+            r['y_true'], r['y_prob_rg'])
+        lw = 2.8 if 'V6' in r['model_name'] \
+                 else 2.0
+        ls = '-'  if 'V6' in r['model_name'] \
+                 else '--'
+        ax.plot(fpr_c,tpr_c,lw=lw,ls=ls,
+                color=col,
+                label="{} (AUC={:.4f})".format(
+                    r['model_name'],
+                    r['roc_auc']))
+    ax.plot([0,1],[0,1],'k--',lw=1.0)
+    ax.set_xlabel(
+        'FPR (1-Specificity)',
+        fontsize=12,fontweight='bold')
+    ax.set_ylabel(
+        'TPR (Sensitivity)',
+        fontsize=12,fontweight='bold')
+    ax.set_title(title,fontsize=14,
+                 fontweight='bold')
+    ax.legend(loc='lower right',fontsize=9)
+    ax.grid(True,alpha=0.35,ls='--')
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    plt.tight_layout()
+    plt.savefig(fname,dpi=600,
+                bbox_inches='tight',
+                facecolor='white')
+    print("Saved:",fname); plt.show()
+
+def _radar(results, palette, title, fname):
+    keys   = ['precision','recall','specificity',
+               'f1','roc_auc','avg_precision',
+               'mcc','bal_acc']
+    labels = ['Precision','Sensitivity',
+               'Specificity','F1','AUC-ROC',
+               'PR-AUC','MCC','BalAcc']
+    def _nm(k,v):
+        return (v+1)/2.0 if k=='mcc' else v
+    angles = np.linspace(
+        0,2*np.pi,len(labels),
+        endpoint=False).tolist()
+    angles += angles[:1]
+    fig,ax = plt.subplots(
+        figsize=(9,9),
+        subplot_kw=dict(polar=True))
+    for r,col in zip(results,palette):
+        vals = [_nm(k,r[k]) for k in keys]
+        vals += [vals[0]]
+        lw = 2.5 if 'V6' in r['model_name'] \
+                 else 1.8
+        ax.plot(angles,vals,lw=lw,color=col,
+                label=r['model_name'])
+        ax.fill(angles,vals,alpha=0.07,color=col)
+    ax.set_thetagrids(
+        np.degrees(angles[:-1]),labels,
+        fontsize=10)
+    ax.set_ylim(0,1)
+    ax.set_yticks([.2,.4,.6,.8,1.0])
+    ax.set_yticklabels(
+        ['0.2','0.4','0.6','0.8','1.0'],
+        fontsize=8)
+    ax.set_title(title,fontsize=13,
+                 fontweight='bold',pad=20)
+    ax.legend(loc='upper right',
+              bbox_to_anchor=(1.42,1.15),
+              fontsize=9)
+    ax.grid(True,alpha=0.45)
+    plt.tight_layout()
+    plt.savefig(fname,dpi=600,
+                bbox_inches='tight',
+                facecolor='white')
+    print("Saved:",fname); plt.show()
+
+def _cm_grid(results, title, fname, ncols=3):
+    n     = len(results)
+    nrows = int(np.ceil(n/ncols))
+    fig,axes = plt.subplots(
+        nrows,ncols,
+        figsize=(ncols*4.5,nrows*4.2))
+    axes = axes.flatten()
+    for i,r in enumerate(results):
+        cm  = r['confusion_matrix']
+        cmn = (cm.astype('float')/
+               cm.sum(axis=1)[:,np.newaxis])
+        sns.heatmap(
+            cmn,annot=True,fmt='.2%',
+            cmap='Blues',ax=axes[i],
+            xticklabels=CLASS_NAMES,
+            yticklabels=CLASS_NAMES,
+            annot_kws={'size':11,
+                       'weight':'bold'},
+            cbar_kws={'shrink':0.8})
+        axes[i].set_xlabel('Predicted',
+                           fontsize=10)
+        axes[i].set_ylabel('True',fontsize=10)
+        axes[i].set_title(
+            "{}\nAUC={:.4f} MCC={:.4f}".format(
+                r['model_name'],
+                r['roc_auc'],r['mcc']),
+            fontsize=9,fontweight='bold')
+    for j in range(i+1,len(axes)):
+        axes[j].axis('off')
+    fig.suptitle(title,fontsize=14,
+                 fontweight='bold',y=1.01)
+    plt.tight_layout()
+    plt.savefig(fname,dpi=600,
+                bbox_inches='tight',
+                facecolor='white')
+    print("Saved:",fname); plt.show()
+
+def _heatmap(results, title, fname):
+    hk = ['Accuracy(%)','Precision(PPV)',
+          'Sensitivity(TPR)','Specificity(TNR)',
+          'NPV','FPR','FNR','F1','F2','F0.5',
+          'MCC','CohenKappa','BalancedAcc',
+          'AUC-ROC','PR-AUC','BrierScore']
+    hmap = {
+        'Accuracy(%)':      ('accuracy',True),
+        'Precision(PPV)':   ('precision',False),
+        'Sensitivity(TPR)': ('recall',False),
+        'Specificity(TNR)': ('specificity',False),
+        'NPV':              ('npv',False),
+        'FPR':              ('fpr',True),
+        'FNR':              ('fnr',True),
+        'F1':               ('f1',False),
+        'F2':               ('f2',False),
+        'F0.5':             ('f05',False),
+        'MCC':              ('mcc',False),
+        'CohenKappa':       ('kappa',False),
+        'BalancedAcc':      ('bal_acc',False),
+        'AUC-ROC':          ('roc_auc',False),
+        'PR-AUC':           ('avg_precision',False),
+        'BrierScore':       ('brier',True),
+    }
+    def _get(r,k):
+        fld,div = hmap[k]
+        v = r[fld]
+        return v/100 if div and k=='Accuracy(%)'\
+               else v
+    data = np.array([
+        [_get(r,k) for k in hk]
+        for r in results])
+    disp = data.copy()
+    for j,k in enumerate(hk):
+        if hmap[k][1]: disp[:,j]=1-disp[:,j]
+    names = [r['model_name'] for r in results]
+    fig,ax = plt.subplots(
+        figsize=(18,0.75*len(results)+2.5))
+    im = ax.imshow(disp,aspect='auto',
+                   cmap='YlOrRd',
+                   vmin=0.4,vmax=1.0)
+    ax.set_xticks(range(len(hk)))
+    ax.set_xticklabels(
+        [k+('\n(inv)' if hmap[k][1] else '')
+         for k in hk],
+        fontsize=8,rotation=30,ha='right')
+    ax.set_yticks(range(len(names)))
+    ax.set_yticklabels(names,fontsize=11)
+    for i in range(len(names)):
+        for j in range(len(hk)):
+            v = data[i,j]
+            ax.text(j,i,'{:.3f}'.format(v),
+                    ha='center',va='center',
+                    fontsize=8,fontweight='bold',
+                    color='white'
+                    if disp[i,j]>0.82
+                    else 'black')
+    plt.colorbar(im,ax=ax,fraction=0.02,
+                 pad=0.01).set_label(
+        'Score (error cols inverted)',
+        fontsize=10)
+    ax.set_title(title,fontsize=14,
+                 fontweight='bold',pad=12)
+    plt.tight_layout()
+    plt.savefig(fname,dpi=600,
+                bbox_inches='tight',
+                facecolor='white')
+    print("Saved:",fname); plt.show()
+
+def _train_overlay(results, palette,
+                   suptitle, fname):
+    fig,axes = plt.subplots(1,2,figsize=(15,6))
+    for r,col in zip(results,palette):
+        mt = r['metrics_tracker']
+        er = range(1,len(mt.val_losses)+1)
+        lw = 2.8 if 'V6' in r['model_name'] \
+                 else 1.8
+        axes[0].plot(er,mt.val_losses,lw=lw,
+                     color=col,
+                     label=r['model_name'])
+        axes[1].plot(er,mt.val_accs,lw=lw,
+                     color=col,
+                     label=r['model_name'])
+    for ax,yl,tl in zip(axes,
+            ['Validation Loss',
+             'Validation Accuracy (%)'],
+            ['Val Loss','Val Accuracy']):
+        ax.set_xlabel('Epoch',fontsize=12,
+                      fontweight='bold')
+        ax.set_ylabel(yl,fontsize=12,
+                      fontweight='bold')
+        ax.set_title(tl,fontsize=13,
+                     fontweight='bold')
+        ax.legend(fontsize=8,ncol=2)
+        ax.grid(True,alpha=0.35,ls='--')
+        ax.spines['top'].set_visible(False)
+        ax.spines['right'].set_visible(False)
+    fig.suptitle(suptitle,fontsize=14,
+                 fontweight='bold')
+    plt.tight_layout()
+    plt.savefig(fname,dpi=600,
+                bbox_inches='tight',
+                facecolor='white')
+    print("Saved:",fname); plt.show()
+
+# ══════════════════════════════════════════════════════════════════
+# PRETRAINED PLOTS  (pt_fig1–8)
+# ══════════════════════════════════════════════════════════════════
+_grouped_bar(
+    pretrained_results, PAL_PT,
+    'Core Metrics -- Pretrained Models (SEED=42)',
+    'pt_fig1_grouped_bar.png')
+
+_roc_plot(
+    pretrained_results, PAL_PT,
+    'ROC Curves -- Pretrained Models (SEED=42)',
+    'pt_fig2_roc.png')
+
+# Efficiency scatter
+fig,ax = plt.subplots(figsize=(9,6))
+for r,col in zip(pretrained_results,PAL_PT):
+    pm = r['total_params']/1e6
+    ax.scatter(r['avg_inf_ms'],r['roc_auc'],
+               s=pm*25,color=col,
+               edgecolors='black',lw=0.8,
+               zorder=5,alpha=0.9)
+    ax.annotate(r['model_name'],
+                (r['avg_inf_ms'],r['roc_auc']),
+                textcoords="offset points",
+                xytext=(8,4),fontsize=9,
+                fontweight='bold',color=col)
+ax.set_xlabel('Avg Inference Time (ms)',
+              fontsize=12,fontweight='bold')
+ax.set_ylabel('AUC-ROC',fontsize=12,
+              fontweight='bold')
+ax.set_title(
+    'Accuracy-Efficiency Trade-off\n'
+    '(bubble proportional to params)',
+    fontsize=13,fontweight='bold')
+ax.grid(True,alpha=0.35,ls='--')
+ax.spines['top'].set_visible(False)
+ax.spines['right'].set_visible(False)
+plt.tight_layout()
+plt.savefig('pt_fig3_efficiency.png',dpi=600,
+            bbox_inches='tight',
+            facecolor='white')
+print("Saved: pt_fig3_efficiency.png"); plt.show()
+
+_radar(
+    pretrained_results, PAL_PT,
+    'Clinical Metrics Radar -- '
+    'Pretrained Models (SEED=42)',
+    'pt_fig4_radar.png')
+
+_cm_grid(
+    pretrained_results,
+    'Confusion Matrices -- '
+    'Pretrained Models (SEED=42)',
+    'pt_fig5_conf_matrices.png', ncols=3)
+
+_heatmap(
+    pretrained_results,
+    'Metrics Heatmap -- '
+    'Pretrained Models (SEED=42)',
+    'pt_fig6_heatmap.png')
+
+# AUC vs params sorted bar
+pt_aucs    = [r['roc_auc'] for r in pretrained_results]
+pt_params  = [r['total_params']/1e6
+              for r in pretrained_results]
+pt_names   = [r['model_name']
+              for r in pretrained_results]
+si = np.argsort(pt_aucs)[::-1]
+fig,ax1 = plt.subplots(figsize=(12,6))
+xs = np.arange(len(si))
+b1 = ax1.bar(xs-0.2,
+             [pt_aucs[i] for i in si],0.35,
+             color=[PAL_PT[i] for i in si],
+             edgecolor='black',lw=0.8,
+             label='AUC-ROC',alpha=0.9)
+for bar,val in zip(b1,[pt_aucs[i] for i in si]):
+    ax1.text(bar.get_x()+bar.get_width()/2,
+             bar.get_height()+0.003,
+             '{:.4f}'.format(val),
+             ha='center',va='bottom',
+             fontsize=9,fontweight='bold')
+ax2 = ax1.twinx()
+ax2.bar(xs+0.2,
+        [pt_params[i] for i in si],0.35,
+        color=[PAL_PT[i] for i in si],
+        edgecolor='black',lw=0.8,
+        alpha=0.4,hatch='///',
+        label='Params(M)')
+for xi,pm in zip(
+        xs,[pt_params[i] for i in si]):
+    ax2.text(xi+0.2,pm+0.2,
+             '{:.1f}M'.format(pm),
+             ha='center',va='bottom',
+             fontsize=8.5)
+ax1.set_xticks(xs)
+ax1.set_xticklabels(
+    [pt_names[i] for i in si],
+    rotation=15,ha='right',fontsize=10)
+ax1.set_ylabel('AUC-ROC',fontsize=12,
+               fontweight='bold')
+ax2.set_ylabel('Parameters (M)',fontsize=12,
+               fontweight='bold')
+ax1.set_ylim(0,1.1)
+ax1.set_title('AUC-ROC vs Model Size '
+              '(sorted by AUC)',
+              fontsize=14,fontweight='bold')
+h1,l1 = ax1.get_legend_handles_labels()
+h2,l2 = ax2.get_legend_handles_labels()
+ax1.legend(h1+h2,l1+l2,
+           loc='lower left',fontsize=10)
+ax1.grid(True,alpha=0.3,ls='--',axis='y')
+ax1.spines['top'].set_visible(False)
+plt.tight_layout()
+plt.savefig('pt_fig7_auc_vs_params.png',
+            dpi=600,bbox_inches='tight',
+            facecolor='white')
+print("Saved: pt_fig7_auc_vs_params.png")
+plt.show()
+
+_train_overlay(
+    pretrained_results, PAL_PT,
+    'Training Convergence -- '
+    'Pretrained Models (SEED=42)',
+    'pt_fig8_training.png')
+
+# ══════════════════════════════════════════════════════════════════
+# ABLATION PLOTS  (abl_fig1–8)
+# ══════════════════════════════════════════════════════════════════
+_grouped_bar(
+    ablation_results, PAL_ABL,
+    'Core Metrics -- Ablation Study '
+    'V1→V6 (SEED=42)',
+    'abl_fig1_grouped_bar.png',
+    ylim=(0,1.28))
+
+_roc_plot(
+    ablation_results, PAL_ABL,
+    'ROC Curves -- Ablation Study '
+    'V1→V6 (SEED=42)',
+    'abl_fig2_roc.png')
+
+# Incremental component gain chart
+abl_names = [r['model_name']
+             for r in ablation_results]
+fig,axes = plt.subplots(2,2,figsize=(14,10))
+fig.suptitle(
+    'Ablation -- Incremental Gain '
+    'V1→V6 (SEED=42)',
+    fontsize=14,fontweight='bold')
+for ax,key,ylabel,title in zip(
+        axes.flatten(),
+        ['roc_auc','f1','recall','specificity'],
+        ['AUC-ROC','F1','Sensitivity',
+         'Specificity'],
+        ['AUC-ROC per Variant',
+         'F1 per Variant',
+         'Sensitivity per Variant',
+         'Specificity per Variant']):
+    vals = [r[key] for r in ablation_results]
+    bars = ax.bar(range(len(abl_names)),vals,
+                  color=PAL_ABL,
+                  edgecolor='black',lw=0.8)
+    for bar,val in zip(bars,vals):
+        ax.text(bar.get_x()+bar.get_width()/2,
+                bar.get_height()+0.003,
+                '{:.4f}'.format(val),
+                ha='center',va='bottom',
+                fontsize=9,fontweight='bold')
+    ax.set_xticks(range(len(abl_names)))
+    ax.set_xticklabels(
+        [n.split('-')[0] for n in abl_names],
+        fontsize=10)
+    ax.set_ylabel(ylabel,fontsize=11,
+                  fontweight='bold')
+    ax.set_title(title,fontsize=12,
+                 fontweight='bold')
+    ax.set_ylim(0,1.12)
+    ax.grid(True,alpha=0.35,ls='--',axis='y')
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    base = vals[0]
+    for i in range(1,len(vals)):
+        delta = vals[i]-base
+        ax.annotate(
+            'D{:+.3f}'.format(delta),
+            xy=(i,vals[i]+0.005),
+            fontsize=7.5,ha='center',
+            color='green' if delta>0
+                          else 'red',
+            fontweight='bold')
+plt.tight_layout()
+plt.savefig('abl_fig3_incremental.png',
+            dpi=600,bbox_inches='tight',
+            facecolor='white')
+print("Saved: abl_fig3_incremental.png")
+plt.show()
+
+_radar(
+    ablation_results, PAL_ABL,
+    'Clinical Metrics Radar -- '
+    'Ablation V1→V6 (SEED=42)',
+    'abl_fig4_radar.png')
+
+_cm_grid(
+    ablation_results,
+    'Confusion Matrices -- '
+    'Ablation Study V1→V6 (SEED=42)',
+    'abl_fig5_conf_matrices.png', ncols=3)
+
+_heatmap(
+    ablation_results,
+    'Metrics Heatmap -- '
+    'Ablation Study V1→V6 (SEED=42)',
+    'abl_fig6_heatmap.png')
+
+# Error rates comparison (ablation)
+err_labels = ['FPR','FNR','FDR','FOR',
+              'BrierScore','LogLoss(norm)']
+fig,ax = plt.subplots(figsize=(15,6))
+x3  = np.arange(len(err_labels))
+n_a = len(ablation_results)
+off3 = np.linspace(
+    -(n_a-1)/2*0.12,(n_a-1)/2*0.12,n_a)
+max_ll = max(r['logloss']
+             for r in ablation_results)
+for i,(r,col) in enumerate(
+        zip(ablation_results,PAL_ABL)):
+    ll_n = (r['logloss']/max_ll
+            if max_ll>0 else 0)
+    vals = [r['fpr'],r['fnr'],
+            r['metrics']['FDR'],
+            r['metrics']['FOR'],
+            r['brier'],ll_n]
+    bars = ax.bar(x3+off3[i],vals,0.12,
+                  label=r['model_name'],
+                  color=col,edgecolor='black',
+                  lw=0.6,alpha=0.92)
+    for bar,val in zip(bars,vals):
+        ax.text(
+            bar.get_x()+bar.get_width()/2,
+            bar.get_height()+0.003,
+            '{:.3f}'.format(val),
+            ha='center',va='bottom',
+            fontsize=5.5,rotation=90,
+            fontweight='bold',color=col)
+ax.set_xticks(x3)
+ax.set_xticklabels(err_labels,fontsize=11)
+ax.set_ylim(0,1.15)
+ax.set_ylabel('Rate/Score (lower=better)',
+              fontsize=12,fontweight='bold')
+ax.set_title(
+    'Error Rates -- Ablation V1→V6 (SEED=42)',
+    fontsize=14,fontweight='bold',pad=12)
+ax.legend(loc='upper right',fontsize=8,
+          ncol=2,framealpha=0.9)
+ax.grid(True,alpha=0.35,ls='--',axis='y')
+ax.spines['top'].set_visible(False)
+ax.spines['right'].set_visible(False)
+plt.tight_layout()
+plt.savefig('abl_fig7_error_rates.png',
+            dpi=600,bbox_inches='tight',
+            facecolor='white')
+print("Saved: abl_fig7_error_rates.png")
+plt.show()
+
+_train_overlay(
+    ablation_results, PAL_ABL,
+    'Training Convergence -- '
+    'Ablation V1→V6 (SEED=42)',
+    'abl_fig8_training.png')
+
+# ══════════════════════════════════════════════════════════════════
+# FINAL SUMMARY TABLES
+# ══════════════════════════════════════════════════════════════════
+def _print_summary(results, title):
+    print("\n"+"="*100)
+    print("  "+title)
+    print("="*100)
+    hdr = ("{:<22}{:>7}{:>7}{:>7}{:>7}"
+           "{:>7}{:>7}{:>7}{:>7}{:>7}"
+           "{:>7}{:>8}{:>8}").format(
+        'Model','Acc%','AUC','F1',
+        'Sens','Spec','Prec','NPV',
+        'MCC','Kappa','BalAcc',
+        'Brier','LogLoss')
+    print(hdr); print('-'*100)
+    best = max(r['roc_auc'] for r in results)
+    for r in results:
+        star = '*' if r['roc_auc']==best else ' '
+        print(
+            ("{}{:<21}{:>7.2f}{:>7.4f}"
+             "{:>7.4f}{:>7.4f}{:>7.4f}"
+             "{:>7.4f}{:>7.4f}{:>7.4f}"
+             "{:>7.4f}{:>7.4f}"
+             "{:>8.4f}{:>8.4f}").format(
+            star,
+            r['model_name'],
+            r['accuracy'],
+            r['roc_auc'],
+            r['f1'],
+            r['recall'],
+            r['specificity'],
+            r['precision'],
+            r['npv'],
+            r['mcc'],
+            r['kappa'],
+            r['bal_acc'],
+            r['brier'],
+            r['logloss']))
+    print("="*100)
+
+_print_summary(pretrained_results,
+    "PRETRAINED MODEL COMPARISON (SEED=42)")
+_print_summary(ablation_results,
+    "ABLATION STUDY V1→V6 (SEED=42)")
+
+print("\n"+"="*70)
+print("  ALL OUTPUTS")
+print("="*70)
+print("  CSVs:")
+print("    results_pretrained_models.csv")
+print("    results_ablation_study.csv")
+print("    results_ALL_models.csv")
+print("  Pretrained figs: pt_fig1-8 (600 DPI)")
+print("  Ablation figs  : abl_fig1-8 (600 DPI)")
+print("  Per-model      : curves_*.png (600 DPI)")
+print("  GradCAM        : gradcam_*.png (300 DPI)")
+print("="*70)
